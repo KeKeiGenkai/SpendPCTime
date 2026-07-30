@@ -1,0 +1,634 @@
+package ui
+
+import (
+	"fmt"
+	"image/color"
+	"math"
+	"sort"
+	"time"
+
+	"SpendPCTime/internal/i18n"
+	"SpendPCTime/internal/store"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
+)
+
+const (
+	dayMinutes     = 24 * 60
+	laneHeight     = float32(28)
+	laneGap        = float32(6)
+	scaleHeight    = float32(22)
+	timelinePad    = float32(8)
+	timelineMinW   = float32(480)
+	timelineMinH   = float32(160)
+	minViewMinutes = 30.0 // closest zoom = 30 minutes
+	maxTickLabels  = 12
+)
+
+type timelineWidget struct {
+	widget.BaseWidget
+	ui        *AppUI
+	lanes     [][]uiTimelineSeg
+	appByID   map[int64]store.AppDayStat
+	hoverInfo *widget.Label
+	rangeLbl  *widget.Label
+
+	viewStart float64 // minutes from day start
+	viewEnd   float64
+
+	dragging  bool
+	dragMoved bool
+	dragLastX float32
+
+	objects []fyne.CanvasObject
+	size    fyne.Size
+}
+
+func newTimelineWidget(ui *AppUI, lanes [][]uiTimelineSeg, appByID map[int64]store.AppDayStat, hoverInfo, rangeLbl *widget.Label) *timelineWidget {
+	vs, ve := ui.timelineViewStart, ui.timelineViewEnd
+	if ve <= vs || ve-vs > dayMinutes || vs < 0 || ve > dayMinutes {
+		vs, ve = 0, dayMinutes
+	}
+	w := &timelineWidget{
+		ui:        ui,
+		lanes:     lanes,
+		appByID:   appByID,
+		hoverInfo: hoverInfo,
+		rangeLbl:  rangeLbl,
+		viewStart: vs,
+		viewEnd:   ve,
+	}
+	w.ExtendBaseWidget(w)
+	w.updateRangeLabel()
+	return w
+}
+
+func (w *timelineWidget) CreateRenderer() fyne.WidgetRenderer {
+	w.rebuild()
+	return &timelineRenderer{w: w}
+}
+
+func (w *timelineWidget) MinSize() fyne.Size {
+	h := timelinePad + float32(len(w.lanes))*(laneHeight+laneGap) + scaleHeight + timelinePad
+	if h < timelineMinH {
+		h = timelineMinH
+	}
+	return fyne.NewSize(timelineMinW, h)
+}
+
+func (w *timelineWidget) Resize(size fyne.Size) {
+	w.size = size
+	w.BaseWidget.Resize(size)
+	w.layoutObjects()
+}
+
+func (w *timelineWidget) viewSpan() float64 {
+	span := w.viewEnd - w.viewStart
+	if span < minViewMinutes {
+		return minViewMinutes
+	}
+	return span
+}
+
+func (w *timelineWidget) persistView() {
+	if w.ui == nil {
+		return
+	}
+	w.ui.timelineViewStart = w.viewStart
+	w.ui.timelineViewEnd = w.viewEnd
+	w.updateRangeLabel()
+}
+
+func (w *timelineWidget) updateRangeLabel() {
+	if w.rangeLbl == nil {
+		return
+	}
+	if w.viewStart <= 0 && w.viewEnd >= dayMinutes {
+		w.rangeLbl.SetText(localized("Весь день", "Full day"))
+		return
+	}
+	w.rangeLbl.SetText(fmt.Sprintf("%s–%s", formatMinuteClock(w.viewStart), formatMinuteClock(w.viewEnd)))
+}
+
+func (w *timelineWidget) setView(start, end float64) {
+	span := end - start
+	if span < minViewMinutes {
+		mid := (start + end) / 2
+		start = mid - minViewMinutes/2
+		end = mid + minViewMinutes/2
+	}
+	if span > dayMinutes {
+		start, end = 0, dayMinutes
+	}
+	if start < 0 {
+		end -= start
+		start = 0
+	}
+	if end > dayMinutes {
+		start -= end - dayMinutes
+		end = dayMinutes
+	}
+	if start < 0 {
+		start = 0
+	}
+	w.viewStart = start
+	w.viewEnd = end
+	w.persistView()
+	w.rebuild()
+	w.Refresh()
+}
+
+func (w *timelineWidget) zoomAt(factor float64, anchorMin float64) {
+	span := w.viewSpan()
+	newSpan := span * factor
+	if newSpan < minViewMinutes {
+		newSpan = minViewMinutes
+	}
+	if newSpan > dayMinutes {
+		w.setView(0, dayMinutes)
+		return
+	}
+	// Keep anchor under the same relative position.
+	rel := 0.5
+	if span > 0 {
+		rel = (anchorMin - w.viewStart) / span
+	}
+	rel = clampF(rel, 0, 1)
+	start := anchorMin - rel*newSpan
+	end := start + newSpan
+	w.setView(start, end)
+}
+
+func (w *timelineWidget) zoomIn() {
+	anchor := (w.viewStart + w.viewEnd) / 2
+	w.zoomAt(0.6, anchor)
+}
+
+func (w *timelineWidget) zoomOut() {
+	anchor := (w.viewStart + w.viewEnd) / 2
+	w.zoomAt(1.0/0.6, anchor)
+}
+
+func (w *timelineWidget) resetZoom() {
+	w.setView(0, dayMinutes)
+}
+
+func (w *timelineWidget) pan(deltaMin float64) {
+	w.setView(w.viewStart+deltaMin, w.viewEnd+deltaMin)
+}
+
+func (w *timelineWidget) Tapped(e *fyne.PointEvent) {
+	if w.dragMoved {
+		w.dragMoved = false
+		return
+	}
+	if seg, ok := w.hitTest(e.Position); ok {
+		w.ui.showNoteDialog(seg.appID, seg.displayName, nil, w.ui.day)
+	}
+}
+
+func (w *timelineWidget) TappedSecondary(e *fyne.PointEvent) {
+	if seg, ok := w.hitTest(e.Position); ok {
+		w.ui.showAppContextMenu(seg.appID, seg.displayName, false, e.AbsolutePosition)
+	}
+}
+
+func (w *timelineWidget) Dragged(e *fyne.DragEvent) {
+	if !w.dragging {
+		w.dragging = true
+		w.dragMoved = false
+		w.dragLastX = e.Position.X
+	}
+	dx := e.Position.X - w.dragLastX
+	if dx == 0 && e.Dragged.DX == 0 {
+		return
+	}
+	if abs32(dx) > 2 || abs32(e.Dragged.DX) > 2 {
+		w.dragMoved = true
+	}
+	w.dragLastX = e.Position.X
+	usable := w.size.Width - timelinePad*2
+	if usable < 1 {
+		return
+	}
+	delta := e.Dragged.DX
+	if delta == 0 {
+		delta = dx
+	}
+	deltaMin := -float64(delta) / float64(usable) * w.viewSpan()
+	if deltaMin == 0 {
+		return
+	}
+	// If viewing the full day, zoom into a 6h window around cursor first so pan is useful.
+	if w.viewStart <= 0 && w.viewEnd >= dayMinutes {
+		anchor := w.xToMin(e.Position.X)
+		w.setView(anchor-3*60, anchor+3*60)
+		return
+	}
+	w.pan(deltaMin)
+}
+
+func (w *timelineWidget) DragEnd() {
+	w.dragging = false
+}
+
+func abs32(v float32) float32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func (w *timelineWidget) Scrolled(e *fyne.ScrollEvent) {
+	anchor := w.xToMin(e.Position.X)
+	// Inverted vs previous: scroll up = zoom in, scroll down = zoom out.
+	if e.Scrolled.DY > 0 {
+		w.zoomAt(0.8, anchor)
+	} else if e.Scrolled.DY < 0 {
+		w.zoomAt(1.25, anchor)
+	}
+}
+
+func (w *timelineWidget) MouseIn(*desktop.MouseEvent) {}
+
+func (w *timelineWidget) MouseMoved(e *desktop.MouseEvent) {
+	if w.hoverInfo == nil || w.dragging {
+		return
+	}
+	if seg, ok := w.hitTest(e.Position); ok {
+		w.hoverInfo.SetText(fmt.Sprintf("%s · %s–%s · %s",
+			seg.displayName,
+			formatMinuteClock(seg.startMin),
+			formatMinuteClock(seg.endMin),
+			fmtDuration(seg.activeSecs+seg.idleSecs),
+		))
+		return
+	}
+	w.hoverInfo.SetText(localized("Тяни мышью / ←→ : сдвиг · колёсико: зум · клик: заметка", "Drag / ←→ : pan · scroll: zoom · click: note"))
+}
+
+func (w *timelineWidget) MouseOut() {
+	if w.hoverInfo != nil {
+		w.hoverInfo.SetText(localized("Тяни мышью / ←→ : сдвиг · колёсико: зум · клик: заметка", "Drag / ←→ : pan · scroll: zoom · click: note"))
+	}
+}
+
+func (w *timelineWidget) FocusGained()   {}
+func (w *timelineWidget) FocusLost()     {}
+func (w *timelineWidget) TypedRune(rune) {}
+
+func (w *timelineWidget) TypedKey(e *fyne.KeyEvent) {
+	step := w.viewSpan() * 0.2
+	switch e.Name {
+	case fyne.KeyLeft:
+		w.pan(-step)
+	case fyne.KeyRight:
+		w.pan(step)
+	case fyne.KeyUp:
+		w.zoomIn()
+	case fyne.KeyDown:
+		w.zoomOut()
+	case fyne.KeyHome:
+		w.resetZoom()
+	}
+}
+
+func (w *timelineWidget) lanesTop() float32 {
+	return timelinePad
+}
+
+func (w *timelineWidget) xToMin(x float32) float64 {
+	usable := w.size.Width - timelinePad*2
+	if usable <= 0 {
+		return w.viewStart
+	}
+	rel := float64((x - timelinePad) / usable)
+	rel = clampF(rel, 0, 1)
+	return w.viewStart + rel*w.viewSpan()
+}
+
+func (w *timelineWidget) minToX(min float64, usable float32) float32 {
+	return float32((min-w.viewStart)/w.viewSpan()) * usable
+}
+
+func (w *timelineWidget) hitTest(pos fyne.Position) (uiTimelineSeg, bool) {
+	y0 := w.lanesTop()
+	for i, lane := range w.lanes {
+		top := y0 + float32(i)*(laneHeight+laneGap)
+		bottom := top + laneHeight
+		if pos.Y < top || pos.Y > bottom {
+			continue
+		}
+		min := w.xToMin(pos.X)
+		for _, seg := range lane {
+			if min >= seg.startMin && min < seg.endMin {
+				return seg, true
+			}
+		}
+	}
+	return uiTimelineSeg{}, false
+}
+
+func (w *timelineWidget) tickStep() float64 {
+	span := w.viewSpan()
+	switch {
+	case span > 12*60:
+		return 3 * 60
+	case span > 6*60:
+		return 60
+	case span > 2*60:
+		return 30
+	case span > 60:
+		return 15
+	case span > 30:
+		return 10
+	default:
+		return 5
+	}
+}
+
+func (w *timelineWidget) tickMinutes() []float64 {
+	step := w.tickStep()
+	start := math.Ceil(w.viewStart/step) * step
+	out := make([]float64, 0, maxTickLabels+2)
+	for t := start; t <= w.viewEnd+0.001; t += step {
+		if t < w.viewStart-0.001 || t > w.viewEnd+0.001 {
+			continue
+		}
+		out = append(out, t)
+		if len(out) > maxTickLabels {
+			break
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, w.viewStart, w.viewEnd)
+	}
+	return out
+}
+
+func (w *timelineWidget) rebuild() {
+	objs := make([]fyne.CanvasObject, 0, 96)
+
+	for _, lane := range w.lanes {
+		bg := canvas.NewRectangle(color.NRGBA{R: 0x90, G: 0x9A, B: 0xA7, A: 0x14})
+		bg.CornerRadius = 8
+		objs = append(objs, bg)
+		for _, seg := range lane {
+			activeFill := seg.color
+			activeFill.A = 230
+			activeRect := canvas.NewRectangle(activeFill)
+			activeRect.CornerRadius = 6
+			objs = append(objs, activeRect)
+
+			idleFill := blendWithWhite(seg.color, 0.72)
+			idleRect := canvas.NewRectangle(idleFill)
+			idleRect.CornerRadius = 6
+			objs = append(objs, idleRect)
+
+			durSec := seg.activeSecs + seg.idleSecs
+			txt := ""
+			vis := math.Min(seg.endMin, w.viewEnd) - math.Max(seg.startMin, w.viewStart)
+			if vis > 0 && durSec >= 25*60 {
+				txt = shortLabel(seg.displayName, fmtDuration(durSec))
+			} else if vis > 0 && durSec >= 5*60 {
+				txt = shortLabel(seg.displayName, "")
+			}
+			label := canvas.NewText(txt, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xF0})
+			label.TextSize = 11
+			label.TextStyle = fyne.TextStyle{Bold: true}
+			objs = append(objs, label)
+		}
+	}
+
+	axis := canvas.NewRectangle(color.NRGBA{R: 0x90, G: 0x9A, B: 0xA7, A: 0x55})
+	objs = append(objs, axis)
+
+	// Enough tick label slots for current zoom.
+	for i := 0; i < maxTickLabels+2; i++ {
+		lbl := canvas.NewText("", theme.ForegroundColor())
+		lbl.TextSize = 11
+		lbl.Color = color.NRGBA{R: 0x6B, G: 0x72, B: 0x80, A: 0xFF}
+		lbl.Hide()
+		objs = append(objs, lbl)
+	}
+
+	w.objects = objs
+	w.layoutObjects()
+}
+
+func (w *timelineWidget) layoutObjects() {
+	if w.size.Width <= 0 {
+		return
+	}
+	pad := timelinePad
+	usable := w.size.Width - pad*2
+	if usable < 40 {
+		usable = 40
+	}
+	idx := 0
+	y0 := w.lanesTop()
+
+	for _, lane := range w.lanes {
+		if idx >= len(w.objects) {
+			return
+		}
+		bg := w.objects[idx].(*canvas.Rectangle)
+		bg.Move(fyne.NewPos(pad, y0))
+		bg.Resize(fyne.NewSize(usable, laneHeight))
+		idx++
+
+		for _, seg := range lane {
+			if idx+2 >= len(w.objects) {
+				return
+			}
+			activeRect := w.objects[idx].(*canvas.Rectangle)
+			idleRect := w.objects[idx+1].(*canvas.Rectangle)
+			label := w.objects[idx+2].(*canvas.Text)
+
+			clipStart := math.Max(seg.startMin, w.viewStart)
+			clipEnd := math.Min(seg.endMin, w.viewEnd)
+			if clipEnd <= clipStart {
+				activeRect.Hide()
+				idleRect.Hide()
+				label.Hide()
+				idx += 3
+				continue
+			}
+			activeRect.Show()
+			label.Show()
+
+			x := pad + w.minToX(clipStart, usable)
+			width := w.minToX(clipEnd, usable) - w.minToX(clipStart, usable)
+			if width < 3 {
+				width = 3
+			}
+
+			// Idle/active split uses whole segment ratios, clipped visually.
+			total := float64(seg.activeSecs + seg.idleSecs)
+			activeRatio := 1.0
+			if total > 0 {
+				activeRatio = float64(seg.activeSecs) / total
+			}
+			// Proportion of visible clip relative to full segment for label placement only.
+			activeW := float32(activeRatio) * width
+			idleW := width - activeW
+
+			activeRect.Move(fyne.NewPos(x, y0+2))
+			activeRect.Resize(fyne.NewSize(activeW, laneHeight-4))
+			if idleW > 0.5 {
+				idleRect.Show()
+				idleRect.Move(fyne.NewPos(x+activeW, y0+2))
+				idleRect.Resize(fyne.NewSize(idleW, laneHeight-4))
+			} else {
+				idleRect.Hide()
+			}
+			label.Move(fyne.NewPos(x+6, y0+6))
+			label.Resize(fyne.NewSize(width-10, 16))
+			idx += 3
+		}
+		y0 += laneHeight + laneGap
+	}
+
+	if idx >= len(w.objects) {
+		return
+	}
+	axis := w.objects[idx].(*canvas.Rectangle)
+	axisY := y0 + 2
+	axis.Move(fyne.NewPos(pad, axisY))
+	axis.Resize(fyne.NewSize(usable, 1))
+	idx++
+
+	ticks := w.tickMinutes()
+	for i := 0; i < maxTickLabels+2; i++ {
+		if idx >= len(w.objects) {
+			return
+		}
+		lbl := w.objects[idx].(*canvas.Text)
+		if i < len(ticks) {
+			t := ticks[i]
+			lbl.Text = formatMinuteClock(t)
+			lbl.Show()
+			x := pad + w.minToX(t, usable) - 14
+			lbl.Move(fyne.NewPos(x, axisY+4))
+			lbl.Resize(fyne.NewSize(36, scaleHeight))
+		} else {
+			lbl.Hide()
+		}
+		idx++
+	}
+}
+
+type timelineRenderer struct {
+	w *timelineWidget
+}
+
+func (r *timelineRenderer) Layout(size fyne.Size) {
+	r.w.size = size
+	r.w.layoutObjects()
+}
+
+func (r *timelineRenderer) MinSize() fyne.Size { return r.w.MinSize() }
+
+func (r *timelineRenderer) Objects() []fyne.CanvasObject { return r.w.objects }
+
+func (r *timelineRenderer) Refresh() {
+	r.w.rebuild()
+	canvas.Refresh(r.w)
+}
+
+func (r *timelineRenderer) Destroy() {}
+
+var _ fyne.Tappable = (*timelineWidget)(nil)
+var _ fyne.SecondaryTappable = (*timelineWidget)(nil)
+var _ fyne.Scrollable = (*timelineWidget)(nil)
+var _ fyne.Draggable = (*timelineWidget)(nil)
+var _ fyne.Focusable = (*timelineWidget)(nil)
+var _ desktop.Hoverable = (*timelineWidget)(nil)
+
+func (ui *AppUI) buildPackedTimeline(stats store.DayStats) fyne.CanvasObject {
+	if len(stats.Segments) == 0 {
+		return container.NewCenter(widget.NewLabel(i18n.T("noData")))
+	}
+
+	appByID := make(map[int64]store.AppDayStat, len(stats.Apps))
+	for _, a := range stats.Apps {
+		appByID[a.AppID] = a
+	}
+	dayStartLocal, err := time.ParseInLocation("2006-01-02", ui.day, time.Local)
+	if err != nil {
+		dayStartLocal = time.Now().In(time.Local).Truncate(24 * time.Hour)
+	}
+	segments := make([]uiTimelineSeg, 0, len(stats.Segments))
+	for _, raw := range stats.Segments {
+		if _, ok := appByID[raw.AppID]; !ok {
+			continue
+		}
+		startLocal := time.Unix(raw.StartUnix, 0).In(time.Local)
+		endLocal := time.Unix(raw.EndUnix, 0).In(time.Local)
+		startMin := clampF(startLocal.Sub(dayStartLocal).Minutes(), 0, dayMinutes)
+		endMin := clampF(endLocal.Sub(dayStartLocal).Minutes(), 0, dayMinutes)
+		if endMin <= startMin {
+			continue
+		}
+		active := raw.ActiveSecs
+		idle := raw.IdleSecs
+		if active+idle <= 0 {
+			active = int64((endMin - startMin) * 60)
+		}
+		idleRatio := 0.0
+		if active+idle > 0 {
+			idleRatio = float64(idle) / float64(active+idle)
+		}
+		segments = append(segments, uiTimelineSeg{
+			appID:       raw.AppID,
+			displayName: raw.DisplayName,
+			startMin:    startMin,
+			endMin:      endMin,
+			color:       appTrackColor(raw.AppID),
+			idleRatio:   idleRatio,
+			activeSecs:  active,
+			idleSecs:    idle,
+		})
+	}
+	if len(segments) == 0 {
+		return container.NewCenter(widget.NewLabel(i18n.T("noData")))
+	}
+	sort.Slice(segments, func(i, j int) bool {
+		if segments[i].startMin == segments[j].startMin {
+			return (segments[i].endMin - segments[i].startMin) > (segments[j].endMin - segments[j].startMin)
+		}
+		return segments[i].startMin < segments[j].startMin
+	})
+	lanes := packTimelineLanes(segments)
+
+	hoverInfo := captionLabel(localized("Тяни мышью / ←→ : сдвиг · колёсико: зум · клик: заметка", "Drag / ←→ : pan · scroll: zoom · click: note"))
+	rangeLbl := widget.NewLabel(localized("Весь день", "Full day"))
+	rangeLbl.TextStyle = fyne.TextStyle{Bold: true}
+
+	board := newTimelineWidget(ui, lanes, appByID, hoverInfo, rangeLbl)
+	ui.timelineBoard = board
+
+	zoomIn := toolButton("＋", board.zoomIn)
+	zoomOut := toolButton("－", board.zoomOut)
+	reset := toolButton(localized("День", "Day"), board.resetZoom)
+
+	toolbar := container.NewBorder(nil, nil,
+		container.NewHBox(sectionTitle(localized("Лента", "Timeline")), rangeLbl),
+		container.NewHBox(zoomOut, zoomIn, reset),
+		nil,
+	)
+
+	scroll := container.NewVScroll(board)
+	scroll.SetMinSize(fyne.NewSize(timelineMinW, timelineMinH))
+
+	return container.NewBorder(
+		container.NewVBox(toolbar, hoverInfo),
+		nil, nil, nil,
+		scroll,
+	)
+}
