@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"SpendPCTime/internal/idle"
+	"SpendPCTime/internal/noise"
 	"SpendPCTime/internal/store"
 )
 
@@ -116,6 +117,9 @@ func (c *Collector) Run(ctx context.Context) {
 }
 
 func (c *Collector) shouldIgnore(name, path string) bool {
+	if noise.HardIgnore(path) || noise.HardIgnore(name) {
+		return true
+	}
 	n := strings.ToLower(filepath.Base(name))
 	if n == "" {
 		n = strings.ToLower(filepath.Base(path))
@@ -136,12 +140,19 @@ func (c *Collector) refreshProcesses(ctx context.Context) {
 		c.mu.Unlock()
 	}
 
+	visible := pathsWithVisibleWindows()
 	current := map[string]ProcessInfo{}
 	for _, p := range procs {
 		if c.shouldIgnore(p.Name, p.ExePath) {
 			continue
 		}
 		key := strings.ToLower(p.ExePath)
+		// Prefer apps with a real window. Allowlist can bypass (rare tray apps).
+		if visible != nil {
+			if _, ok := visible[key]; !ok && !noise.NeverAutoHide(p.ExePath) {
+				continue
+			}
+		}
 		current[key] = p
 	}
 

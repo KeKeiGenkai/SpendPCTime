@@ -4,8 +4,8 @@ $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";"
 Set-Location $PSScriptRoot
 New-Item -ItemType Directory -Force -Path build\bin | Out-Null
 
-# Keep embedded SVG in sync with root icon.svg, then rasterize for Windows PE icon.
-Copy-Item -Force icon.svg internal\assets\icon.svg
+# Rasterize root icon.png into embed + Windows PE icon.
+if (-not (Test-Path icon.png)) { throw "icon.png missing in project root" }
 go run ./tools/genicon .
 $gopathBin = Join-Path (go env GOPATH) "bin"
 $rsrc = Join-Path $gopathBin "rsrc.exe"

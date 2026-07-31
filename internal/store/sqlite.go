@@ -186,7 +186,7 @@ func (s *SQLite) backfillAutoHidden() error {
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil {
 		return err
 	}
-	if ver >= 4 {
+	if ver >= 5 {
 		return nil
 	}
 	rows, err := s.db.Query(`SELECT id, exe_path, hidden FROM apps`)
@@ -213,11 +213,16 @@ func (s *SQLite) backfillAutoHidden() error {
 	for _, r := range list {
 		key := appcanon.Key(r.path)
 		_, _ = s.db.Exec(`UPDATE apps SET canonical_key=? WHERE id=? AND (canonical_key='' OR canonical_key IS NULL)`, key, r.id)
+		if noise.HardIgnore(r.path) {
+			// Drop hard-noise from tracking history so first-run lists stay clean.
+			_, _ = s.db.Exec(`UPDATE apps SET hidden=1, overlay_enabled=0, blacklisted=1 WHERE id=?`, r.id)
+			continue
+		}
 		if noise.ShouldAutoHide(r.path) {
 			_, _ = s.db.Exec(`UPDATE apps SET hidden=1, overlay_enabled=0 WHERE id=?`, r.id)
 		}
 	}
-	_, err = s.db.Exec(`PRAGMA user_version = 4`)
+	_, err = s.db.Exec(`PRAGMA user_version = 5`)
 	return err
 }
 

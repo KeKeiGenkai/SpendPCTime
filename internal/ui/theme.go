@@ -119,15 +119,15 @@ func (t *notionTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant)
 func (t *notionTheme) Size(name fyne.ThemeSizeName) float32 {
 	switch name {
 	case theme.SizeNamePadding:
-		return 10
-	case theme.SizeNameInnerPadding:
 		return 8
+	case theme.SizeNameInnerPadding:
+		return 6
 	case theme.SizeNameText:
 		return 13
 	case theme.SizeNameHeadingText:
-		return 20
+		return 18
 	case theme.SizeNameSubHeadingText:
-		return 15
+		return 14
 	case theme.SizeNameCaptionText:
 		return 11
 	case theme.SizeNameInputRadius:

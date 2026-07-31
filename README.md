@@ -1,19 +1,23 @@
 # SpendPCTime
 
-Windows desktop app (Go + Fyne): tracks running processes, shows a day timeline, and lets you mark sessions.
+Windows-приложение (Go + Fyne): считает время в процессах, показывает таймлайн дня и помогает оставлять заметки перед следующим запуском.
 
-## Build
+## Скачать
+
+Готовый `.exe` — в [Releases](https://github.com/KeKeiGenkai/SpendPCTime/releases).
+
+## Сборка из исходников
 
 ```powershell
 .\build.ps1
 ```
 
-Output: `build\bin\SpendPCTime.exe` (GUI, no console).
+Результат: `build\bin\SpendPCTime.exe`.
 
-Requires Go and [`rsrc`](https://github.com/akavel/rsrc) on `PATH` (or `%USERPROFILE%\go\bin`).
+Нужны Go и [`rsrc`](https://github.com/akavel/rsrc) (`go install github.com/akavel/rsrc@latest`).
 
-## Data
+## Данные
 
-SQLite DB: `%AppData%\SpendPCTime\spendpctime.db`
+Всё локально: `%AppData%\SpendPCTime\spendpctime.db`
 
-Close the window to hide to tray. Quit from the tray menu.
+Закрытие окна — в трей. Выход — из меню трея.

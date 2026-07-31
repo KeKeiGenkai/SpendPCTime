@@ -22,10 +22,10 @@ const (
 	dayMinutes     = 24 * 60
 	laneHeight     = float32(28)
 	laneGap        = float32(6)
-	scaleHeight    = float32(22)
-	timelinePad    = float32(8)
+	scaleHeight    = float32(20)
+	timelinePad    = float32(4)
 	timelineMinW   = float32(480)
-	timelineMinH   = float32(160)
+	timelineMinH   = float32(140)
 	minViewMinutes = 30.0 // closest zoom = 30 minutes
 	maxTickLabels  = 12
 )
@@ -35,7 +35,7 @@ type timelineWidget struct {
 	ui        *AppUI
 	lanes     [][]uiTimelineSeg
 	appByID   map[int64]store.AppDayStat
-	hoverInfo *widget.Label
+	hoverInfo *canvas.Text
 	rangeLbl  *widget.Label
 
 	viewStart float64 // minutes from day start
@@ -49,7 +49,7 @@ type timelineWidget struct {
 	size    fyne.Size
 }
 
-func newTimelineWidget(ui *AppUI, lanes [][]uiTimelineSeg, appByID map[int64]store.AppDayStat, hoverInfo, rangeLbl *widget.Label) *timelineWidget {
+func newTimelineWidget(ui *AppUI, lanes [][]uiTimelineSeg, appByID map[int64]store.AppDayStat, hoverInfo *canvas.Text, rangeLbl *widget.Label) *timelineWidget {
 	vs, ve := ui.timelineViewStart, ui.timelineViewEnd
 	if ve <= vs || ve-vs > dayMinutes || vs < 0 || ve > dayMinutes {
 		vs, ve = 0, dayMinutes
@@ -256,25 +256,35 @@ func (w *timelineWidget) Scrolled(e *fyne.ScrollEvent) {
 
 func (w *timelineWidget) MouseIn(*desktop.MouseEvent) {}
 
+func timelineHintText() string {
+	return localized(
+		"Тяни мышью | стрелки: сдвиг | скролл: зум | клик: заметка",
+		"Drag | arrows: pan | scroll: zoom | click: note",
+	)
+}
+
 func (w *timelineWidget) MouseMoved(e *desktop.MouseEvent) {
 	if w.hoverInfo == nil || w.dragging {
 		return
 	}
 	if seg, ok := w.hitTest(e.Position); ok {
-		w.hoverInfo.SetText(fmt.Sprintf("%s · %s–%s · %s",
+		w.hoverInfo.Text = fmt.Sprintf("%s | %s-%s | %s",
 			seg.displayName,
 			formatMinuteClock(seg.startMin),
 			formatMinuteClock(seg.endMin),
 			fmtDuration(seg.activeSecs+seg.idleSecs),
-		))
+		)
+		w.hoverInfo.Refresh()
 		return
 	}
-	w.hoverInfo.SetText(localized("Тяни мышью / ←→ : сдвиг · колёсико: зум · клик: заметка", "Drag / ←→ : pan · scroll: zoom · click: note"))
+	w.hoverInfo.Text = timelineHintText()
+	w.hoverInfo.Refresh()
 }
 
 func (w *timelineWidget) MouseOut() {
 	if w.hoverInfo != nil {
-		w.hoverInfo.SetText(localized("Тяни мышью / ←→ : сдвиг · колёсико: зум · клик: заметка", "Drag / ←→ : pan · scroll: zoom · click: note"))
+		w.hoverInfo.Text = timelineHintText()
+		w.hoverInfo.Refresh()
 	}
 }
 
@@ -379,15 +389,17 @@ func (w *timelineWidget) rebuild() {
 		bg.CornerRadius = 8
 		objs = append(objs, bg)
 		for _, seg := range lane {
-			activeFill := seg.color
-			activeFill.A = 230
-			activeRect := canvas.NewRectangle(activeFill)
-			activeRect.CornerRadius = 6
-			objs = append(objs, activeRect)
+			// One continuous rounded bar; idle is an overlay on the right without its own rounding,
+			// so active|idle reads as a single block.
+			baseFill := seg.color
+			baseFill.A = 230
+			baseRect := canvas.NewRectangle(baseFill)
+			baseRect.CornerRadius = 6
+			objs = append(objs, baseRect)
 
 			idleFill := blendWithWhite(seg.color, 0.72)
 			idleRect := canvas.NewRectangle(idleFill)
-			idleRect.CornerRadius = 6
+			idleRect.CornerRadius = 0
 			objs = append(objs, idleRect)
 
 			durSec := seg.activeSecs + seg.idleSecs
@@ -408,7 +420,6 @@ func (w *timelineWidget) rebuild() {
 	axis := canvas.NewRectangle(color.NRGBA{R: 0x90, G: 0x9A, B: 0xA7, A: 0x55})
 	objs = append(objs, axis)
 
-	// Enough tick label slots for current zoom.
 	for i := 0; i < maxTickLabels+2; i++ {
 		lbl := canvas.NewText("", theme.ForegroundColor())
 		lbl.TextSize = 11
@@ -446,20 +457,20 @@ func (w *timelineWidget) layoutObjects() {
 			if idx+2 >= len(w.objects) {
 				return
 			}
-			activeRect := w.objects[idx].(*canvas.Rectangle)
+			baseRect := w.objects[idx].(*canvas.Rectangle)
 			idleRect := w.objects[idx+1].(*canvas.Rectangle)
 			label := w.objects[idx+2].(*canvas.Text)
 
 			clipStart := math.Max(seg.startMin, w.viewStart)
 			clipEnd := math.Min(seg.endMin, w.viewEnd)
 			if clipEnd <= clipStart {
-				activeRect.Hide()
+				baseRect.Hide()
 				idleRect.Hide()
 				label.Hide()
 				idx += 3
 				continue
 			}
-			activeRect.Show()
+			baseRect.Show()
 			label.Show()
 
 			x := pad + w.minToX(clipStart, usable)
@@ -468,20 +479,19 @@ func (w *timelineWidget) layoutObjects() {
 				width = 3
 			}
 
-			// Idle/active split uses whole segment ratios, clipped visually.
 			total := float64(seg.activeSecs + seg.idleSecs)
 			activeRatio := 1.0
 			if total > 0 {
 				activeRatio = float64(seg.activeSecs) / total
 			}
-			// Proportion of visible clip relative to full segment for label placement only.
 			activeW := float32(activeRatio) * width
 			idleW := width - activeW
 
-			activeRect.Move(fyne.NewPos(x, y0+2))
-			activeRect.Resize(fyne.NewSize(activeW, laneHeight-4))
+			baseRect.Move(fyne.NewPos(x, y0+2))
+			baseRect.Resize(fyne.NewSize(width, laneHeight-4))
 			if idleW > 0.5 {
 				idleRect.Show()
+				// Cover only the idle share; square left edge so it merges with active.
 				idleRect.Move(fyne.NewPos(x+activeW, y0+2))
 				idleRect.Resize(fyne.NewSize(idleW, laneHeight-4))
 			} else {
@@ -606,15 +616,19 @@ func (ui *AppUI) buildPackedTimeline(stats store.DayStats) fyne.CanvasObject {
 	})
 	lanes := packTimelineLanes(segments)
 
-	hoverInfo := captionLabel(localized("Тяни мышью / ←→ : сдвиг · колёсико: зум · клик: заметка", "Drag / ←→ : pan · scroll: zoom · click: note"))
+	hoverInfo := compactHint(timelineHintText(), ui.themeDark())
+	hintH := canvas.NewRectangle(color.NRGBA{})
+	hintH.SetMinSize(fyne.NewSize(1, 14))
+	hintRow := container.NewStack(hintH, hoverInfo)
+
 	rangeLbl := widget.NewLabel(localized("Весь день", "Full day"))
 	rangeLbl.TextStyle = fyne.TextStyle{Bold: true}
 
 	board := newTimelineWidget(ui, lanes, appByID, hoverInfo, rangeLbl)
 	ui.timelineBoard = board
 
-	zoomIn := toolButton("＋", board.zoomIn)
-	zoomOut := toolButton("－", board.zoomOut)
+	zoomIn := toolButton("+", board.zoomIn)
+	zoomOut := toolButton("-", board.zoomOut)
 	reset := toolButton(localized("День", "Day"), board.resetZoom)
 
 	toolbar := container.NewBorder(nil, nil,
@@ -626,9 +640,6 @@ func (ui *AppUI) buildPackedTimeline(stats store.DayStats) fyne.CanvasObject {
 	scroll := container.NewVScroll(board)
 	scroll.SetMinSize(fyne.NewSize(timelineMinW, timelineMinH))
 
-	return container.NewBorder(
-		container.NewVBox(toolbar, hoverInfo),
-		nil, nil, nil,
-		scroll,
-	)
+	head := container.New(&tightVBox{gap: 2}, toolbar, hintRow)
+	return container.NewBorder(head, nil, nil, nil, scroll)
 }

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"SpendPCTime/internal/assets"
 	"SpendPCTime/internal/autostart"
@@ -78,7 +79,7 @@ func Run(fyneApp fyne.App, st store.Store, exePath string) {
 	ui.applyTheme(settings.Theme)
 
 	ui.win = fyneApp.NewWindow(i18n.T("brand"))
-	ui.win.SetIcon(assets.AppIcon)
+	ui.win.SetIcon(assets.IconForTheme(ui.themeDark()))
 	ui.win.Resize(fyne.NewSize(1100, 720))
 	ui.win.SetFixedSize(false)
 	ui.win.SetMaster()
@@ -109,17 +110,38 @@ func Run(fyneApp fyne.App, st store.Store, exePath string) {
 	ui.setupTray()
 	ui.buildShell()
 	ui.bindTimelineKeys()
+	ui.startTodayAutoRefresh()
 
 	if !settings.OnboardingDone {
 		ui.showOnboarding()
 	} else {
 		ui.showPage("today")
 		ui.win.Show()
+		applyNativeWindowChrome(i18n.T("brand"), ui.themeDark())
 	}
 
 	ui.win.ShowAndRun()
 	cancel()
 	_ = st.Close()
+}
+
+func (ui *AppUI) startTodayAutoRefresh() {
+	go func() {
+		t := time.NewTicker(5 * time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ui.ctx.Done():
+				return
+			case <-t.C:
+				fyne.Do(func() {
+					if ui.page == "today" && ui.day == todayString() {
+						ui.showPage("today")
+					}
+				})
+			}
+		}
+	}()
 }
 
 func (ui *AppUI) bindTimelineKeys() {
@@ -144,7 +166,7 @@ func (ui *AppUI) setupTray() {
 	if !ok {
 		return
 	}
-	desk.SetSystemTrayIcon(assets.AppIcon)
+	desk.SetSystemTrayIcon(assets.IconForTheme(ui.themeDark()))
 	desk.SetSystemTrayMenu(fyne.NewMenu(i18n.T("brand"),
 		fyne.NewMenuItem(i18n.T("open"), func() {
 			ui.win.Show()
@@ -169,6 +191,13 @@ func (ui *AppUI) applyTheme(name string) {
 		dark = ui.fyneApp.Settings().ThemeVariant() == theme.VariantDark
 	}
 	ui.fyneApp.Settings().SetTheme(newNotionTheme(dark))
+	ico := assets.IconForTheme(dark)
+	ui.fyneApp.SetIcon(ico)
+	if ui.win != nil {
+		ui.win.SetIcon(ico)
+		applyNativeWindowChrome(i18n.T("brand"), dark)
+	}
+	ui.setupTray()
 }
 
 func (ui *AppUI) buildShell() {
@@ -177,11 +206,14 @@ func (ui *AppUI) buildShell() {
 	ui.navSettings = navButton(i18n.T("settings"), false, func() { ui.showPage("settings") })
 
 	dark := ui.themeDark()
+	brandIcon := widget.NewIcon(assets.IconForTheme(dark))
+	brandIcon.Resize(fyne.NewSize(18, 18))
 	brand := widget.NewLabelWithStyle(i18n.T("brand"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	brandRow := container.NewHBox(brandIcon, brand)
 	tag := captionLabel(localized("учёт времени за ПК", "PC time awareness"))
 
 	navCol := container.NewVBox(
-		brand,
+		brandRow,
 		tag,
 		widget.NewSeparator(),
 		ui.navToday,
@@ -190,14 +222,14 @@ func (ui *AppUI) buildShell() {
 	)
 
 	sideBG := canvas.NewRectangle(sidebarFill(dark))
-	sideBG.SetMinSize(fyne.NewSize(196, 1))
+	sideBG.SetMinSize(fyne.NewSize(188, 1))
 	sideInner := container.NewPadded(navCol)
 	sidebar := container.NewStack(sideBG, sideInner)
 
 	ui.content = container.NewStack()
 	mainPad := container.NewPadded(ui.content)
-	split := container.NewBorder(nil, nil, container.NewHBox(sidebar, widget.NewSeparator()), nil, mainPad)
-	ui.win.SetContent(split)
+	ui.win.SetContent(container.NewBorder(nil, nil, container.NewHBox(sidebar, widget.NewSeparator()), nil, mainPad))
+	applyNativeWindowChrome(i18n.T("brand"), dark)
 }
 
 func (ui *AppUI) refreshNavLabels() {
@@ -266,8 +298,8 @@ func (ui *AppUI) renderTodayPage(stats store.DayStats) fyne.CanvasObject {
 	if err != nil {
 		days = nil
 	}
-	header := softPanel(ui.themeDark(), ui.buildDayNavBar(days))
-	timeline := softPanel(ui.themeDark(), ui.buildPackedTimeline(stats))
+	header := softPanelCompact(ui.themeDark(), ui.buildDayNavBar(days))
+	timeline := softPanelCompact(ui.themeDark(), ui.buildPackedTimeline(stats))
 	list := softPanel(ui.themeDark(), ui.buildTodayAppsList(stats.Apps))
 	split := container.NewVSplit(timeline, list)
 	off := ui.todaySplitOffset
@@ -277,7 +309,7 @@ func (ui *AppUI) renderTodayPage(stats store.DayStats) fyne.CanvasObject {
 	split.SetOffset(off)
 	ui.todaySplit = split
 	gap := canvas.NewRectangle(color.NRGBA{})
-	gap.SetMinSize(fyne.NewSize(1, 8))
+	gap.SetMinSize(fyne.NewSize(1, 4))
 	page := container.NewBorder(container.NewVBox(header, gap), nil, nil, nil, split)
 	if ui.timelineBoard != nil {
 		fyne.Do(func() {
@@ -586,20 +618,62 @@ func (ui *AppUI) renderAppsPage(visible, hidden []store.App) fyne.CanvasObject {
 	title := sectionTitle(i18n.T("apps"))
 	hint := captionLabel(i18n.T("appsHint"))
 
+	state := &appsPageState{
+		ui:      ui,
+		visible: append([]store.App(nil), visible...),
+		hidden:  append([]store.App(nil), hidden...),
+	}
+
 	search := widget.NewEntry()
 	search.SetPlaceHolder(i18n.T("searchApps"))
+	state.search = search
 
 	tabsHost := container.NewStack()
-	rebuild := func(q string) {
+	state.rebuild = func() {
+		q := ""
+		if state.search != nil {
+			q = state.search.Text
+		}
+		state.filteredVis = filterApps(state.visible, q)
+		state.filteredHid = filterApps(state.hidden, q)
+		if state.visList == nil {
+			state.visList = ui.buildAppsListBound(state, false)
+			state.hidList = ui.buildAppsListBound(state, true)
+		} else {
+			state.visList.Refresh()
+			state.hidList.Refresh()
+		}
 		tabs := container.NewAppTabs(
-			container.NewTabItem(i18n.T("visibleApps"), ui.buildAppsList(filterApps(visible, q), false)),
-			container.NewTabItem(i18n.T("hiddenApps"), ui.buildAppsList(filterApps(hidden, q), true)),
+			container.NewTabItem(i18n.T("visibleApps"), state.visList),
+			container.NewTabItem(i18n.T("hiddenApps"), state.hidList),
 		)
+		if state.tabIndex >= 0 && state.tabIndex < len(tabs.Items) {
+			tabs.SelectIndex(state.tabIndex)
+		}
+		tabs.OnSelected = func(tab *container.TabItem) {
+			for i, it := range tabs.Items {
+				if it == tab {
+					state.tabIndex = i
+					break
+				}
+			}
+		}
 		tabsHost.Objects = []fyne.CanvasObject{tabs}
 		tabsHost.Refresh()
 	}
-	rebuild("")
-	search.OnChanged = func(q string) { rebuild(q) }
+	state.rebuild()
+	search.OnChanged = func(string) {
+		// Filter in place — do not recreate lists (preserves scroll).
+		q := search.Text
+		state.filteredVis = filterApps(state.visible, q)
+		state.filteredHid = filterApps(state.hidden, q)
+		if state.visList != nil {
+			state.visList.Refresh()
+		}
+		if state.hidList != nil {
+			state.hidList.Refresh()
+		}
+	}
 
 	head := softPanel(ui.themeDark(), container.NewVBox(title, hint, search))
 	gap := canvas.NewRectangle(color.NRGBA{})
@@ -625,20 +699,90 @@ func filterApps(apps []store.App, q string) []store.App {
 	return out
 }
 
-func (ui *AppUI) buildAppsList(apps []store.App, isHiddenTab bool) fyne.CanvasObject {
-	if len(apps) == 0 {
-		msg := i18n.T("noData")
-		if isHiddenTab {
-			msg = i18n.T("hiddenHint")
-		}
-		return widget.NewLabel(msg)
+type appsPageState struct {
+	ui          *AppUI
+	visible     []store.App
+	hidden      []store.App
+	filteredVis []store.App
+	filteredHid []store.App
+	search      *widget.Entry
+	visList     *widget.List
+	hidList     *widget.List
+	tabIndex    int
+	rebuild     func()
+}
+
+func (s *appsPageState) apps(isHidden bool) []store.App {
+	if isHidden {
+		return s.filteredHid
 	}
+	return s.filteredVis
+}
+
+func (s *appsPageState) setOverlay(appID int64, enabled bool) {
+	flip := func(list []store.App) {
+		for i := range list {
+			if list[i].ID == appID {
+				list[i].OverlayEnabled = enabled
+			}
+		}
+	}
+	flip(s.visible)
+	flip(s.hidden)
+	flip(s.filteredVis)
+	flip(s.filteredHid)
+}
+
+func (s *appsPageState) moveHidden(appID int64, hide bool) {
+	if hide {
+		for i, a := range s.visible {
+			if a.ID != appID {
+				continue
+			}
+			a.Hidden = true
+			s.visible = append(s.visible[:i], s.visible[i+1:]...)
+			s.hidden = append(s.hidden, a)
+			break
+		}
+	} else {
+		for i, a := range s.hidden {
+			if a.ID != appID {
+				continue
+			}
+			a.Hidden = false
+			s.hidden = append(s.hidden[:i], s.hidden[i+1:]...)
+			s.visible = append(s.visible, a)
+			break
+		}
+	}
+	q := ""
+	if s.search != nil {
+		q = s.search.Text
+	}
+	s.filteredVis = filterApps(s.visible, q)
+	s.filteredHid = filterApps(s.hidden, q)
+	if s.visList != nil {
+		s.visList.Refresh()
+	}
+	if s.hidList != nil {
+		s.hidList.Refresh()
+	}
+}
+
+func (ui *AppUI) buildAppsListBound(state *appsPageState, isHiddenTab bool) *widget.List {
 	running := map[int64]bool{}
 	if ui.collector != nil {
 		running = ui.collector.RunningAppIDs()
 	}
-	list := widget.NewList(
-		func() int { return len(apps) },
+	var list *widget.List
+	list = widget.NewList(
+		func() int {
+			apps := state.apps(isHiddenTab)
+			if len(apps) == 0 {
+				return 1
+			}
+			return len(apps)
+		},
 		func() fyne.CanvasObject {
 			ico := widget.NewIcon(theme.FileApplicationIcon())
 			live := widget.NewLabel("")
@@ -652,10 +796,7 @@ func (ui *AppUI) buildAppsList(apps []store.App, isHiddenTab bool) fyne.CanvasOb
 			return container.NewBorder(nil, nil, nil, btns, wrap)
 		},
 		func(id widget.ListItemID, obj fyne.CanvasObject) {
-			if id < 0 || id >= len(apps) {
-				return
-			}
-			a := apps[id]
+			apps := state.apps(isHiddenTab)
 			row := obj.(*fyne.Container)
 			btns, wrapObj := borderRightBoxAndCenter(row)
 			wrap := wrapObj.(*secondaryWrap)
@@ -668,10 +809,26 @@ func (ui *AppUI) buildAppsList(apps []store.App, isHiddenTab bool) fyne.CanvasOb
 			overlayBtn := btns.Objects[0].(*widget.Button)
 			noteBtn := btns.Objects[1].(*widget.Button)
 
+			if len(apps) == 0 {
+				live.SetText("")
+				name.SetText(i18n.T("hiddenHint"))
+				if !isHiddenTab {
+					name.SetText(i18n.T("noData"))
+				}
+				path.SetText("")
+				overlayBtn.Hide()
+				noteBtn.Hide()
+				wrap.onSecondary = nil
+				return
+			}
+			if id < 0 || id >= len(apps) {
+				return
+			}
+			overlayBtn.Show()
+			noteBtn.Show()
+			a := apps[id]
 			name.SetText(a.DisplayName)
-			if running[a.ID] && !isHiddenTab {
-				live.SetText(localized("● в работе", "● running"))
-			} else if running[a.ID] {
+			if running[a.ID] {
 				live.SetText(localized("● в работе", "● running"))
 			} else {
 				live.SetText("")
@@ -694,21 +851,44 @@ func (ui *AppUI) buildAppsList(apps []store.App, isHiddenTab bool) fyne.CanvasOb
 			enabled := a.OverlayEnabled
 			display := a.DisplayName
 			hidden := a.Hidden
+			itemID := id
 			overlayBtn.OnTapped = func() {
+				next := !enabled
 				go func() {
-					_ = ui.store.SetOverlayEnabled(ui.ctx, appID, !enabled)
-					fyne.Do(func() { ui.showPage("apps") })
+					_ = ui.store.SetOverlayEnabled(ui.ctx, appID, next)
+					fyne.Do(func() {
+						state.setOverlay(appID, next)
+						list.RefreshItem(itemID)
+					})
 				}()
 			}
 			noteBtn.OnTapped = func() {
 				ui.showNoteDialog(appID, display, nil, ui.day)
 			}
 			wrap.onSecondary = func(e *fyne.PointEvent) {
-				ui.showAppContextMenu(appID, display, hidden, e.AbsolutePosition)
+				ui.showAppContextMenuBound(state, appID, display, hidden, e.AbsolutePosition)
 			}
 		},
 	)
 	return list
+}
+
+func (ui *AppUI) buildAppsList(apps []store.App, isHiddenTab bool) fyne.CanvasObject {
+	// Kept for tests / simple callers — prefer buildAppsListBound.
+	state := &appsPageState{
+		ui:          ui,
+		visible:     apps,
+		hidden:      nil,
+		filteredVis: apps,
+		filteredHid: nil,
+	}
+	if isHiddenTab {
+		state.hidden = apps
+		state.filteredHid = apps
+		state.visible = nil
+		state.filteredVis = nil
+	}
+	return ui.buildAppsListBound(state, isHiddenTab)
 }
 
 func borderRightBoxAndCenter(row *fyne.Container) (*fyne.Container, fyne.CanvasObject) {
@@ -734,7 +914,7 @@ func borderRightBoxAndCenter(row *fyne.Container) (*fyne.Container, fyne.CanvasO
 	return right, center
 }
 
-func (ui *AppUI) showAppContextMenu(appID int64, displayName string, hidden bool, pos fyne.Position) {
+func (ui *AppUI) showAppContextMenuBound(state *appsPageState, appID int64, displayName string, hidden bool, pos fyne.Position) {
 	hideLabel := i18n.T("hide")
 	if hidden {
 		hideLabel = i18n.T("unhide")
@@ -747,7 +927,10 @@ func (ui *AppUI) showAppContextMenu(appID int64, displayName string, hidden bool
 			go func() {
 				_ = ui.store.SetHidden(ui.ctx, appID, !hidden)
 				fyne.Do(func() {
-					// Refresh only the active page; keep shell/split/zoom intact.
+					if state != nil && ui.page == "apps" {
+						state.moveHidden(appID, !hidden)
+						return
+					}
 					page := ui.page
 					if page == "" {
 						page = "today"
@@ -758,6 +941,10 @@ func (ui *AppUI) showAppContextMenu(appID int64, displayName string, hidden bool
 		}),
 	)
 	widget.ShowPopUpMenuAtPosition(menu, ui.win.Canvas(), pos)
+}
+
+func (ui *AppUI) showAppContextMenu(appID int64, displayName string, hidden bool, pos fyne.Position) {
+	ui.showAppContextMenuBound(nil, appID, displayName, hidden, pos)
 }
 
 func (ui *AppUI) promptRename(appID int64, current string) {
@@ -942,7 +1129,7 @@ func (ui *AppUI) showOverlay(info store.OverlayInfo) {
 	ui.overlaysMu.Unlock()
 
 	w := ui.fyneApp.NewWindow(info.DisplayName)
-	w.SetIcon(assets.AppIcon)
+	w.SetIcon(assets.IconForTheme(ui.themeDark()))
 	w.Resize(fyne.NewSize(440, 220))
 	w.SetFixedSize(true)
 
@@ -1027,4 +1214,5 @@ func (ui *AppUI) showOnboarding() {
 	}
 	ui.content.Refresh()
 	ui.win.Show()
+	applyNativeWindowChrome(i18n.T("brand"), ui.themeDark())
 }
