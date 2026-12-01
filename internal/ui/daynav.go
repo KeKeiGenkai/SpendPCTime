@@ -56,9 +56,11 @@ func (ui *AppUI) buildDayNavBar(daysWithData []string) fyne.CanvasObject {
 		nextBtn.Disable()
 	}
 
-	title := sectionTitle(formatHumanDay(ui.day))
+	title := sectionTitle("")
 	if ui.day == todayString() {
 		title.SetText(i18n.T("today"))
+	} else {
+		title.SetText(formatHumanDay(ui.day))
 	}
 	return container.NewHBox(title, prevBtn, dateBtn, nextBtn)
 }

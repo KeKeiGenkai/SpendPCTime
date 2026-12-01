@@ -65,6 +65,8 @@ var dict = map[Lang]map[string]string{
 		"timelineHint": "Тяни мышью | стрелки: сдвиг | скролл: зум | клик: заметка",
 		"onlyDaysWithHistory": "Только дни с историей",
 		"grayNoData": "серый = нет данных",
+		"dayDetailsShow": "Неделя ▾",
+		"dayDetailsHide": "Свернуть ▴",
 	},
 	EN: {
 		"brand": "SpendPCTime", "today": "Today", "apps": "Apps", "settings": "Settings",
@@ -102,5 +104,7 @@ var dict = map[Lang]map[string]string{
 		"timelineHint": "Drag | arrows: pan | scroll: zoom | click: note",
 		"onlyDaysWithHistory": "Only days with history",
 		"grayNoData": "gray = no data",
+		"dayDetailsShow": "Week ▾",
+		"dayDetailsHide": "Hide ▴",
 	},
 }

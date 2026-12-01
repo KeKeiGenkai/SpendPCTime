@@ -48,6 +48,7 @@ type AppUI struct {
 	timelineViewEnd   float64
 	todaySplitOffset  float64
 	todaySplit        *container.Split
+	todayDetailsOpen  bool
 	timelineBoard     *timelineWidget
 	navHost           *fyne.Container
 	overlaysMu        sync.Mutex
@@ -300,11 +301,36 @@ func (ui *AppUI) renderTodayPage(stats store.DayStats) fyne.CanvasObject {
 		days = nil
 	}
 	dark := ui.themeDark()
+
+	detailsHost := container.NewVBox()
+	rebuildDetails := func() {
+		if ui.todayDetailsOpen {
+			detailsHost.Objects = []fyne.CanvasObject{
+				ui.buildDayMetrics(stats),
+				ui.buildWeekStrip(ui.day),
+			}
+		} else {
+			detailsHost.Objects = nil
+		}
+		detailsHost.Refresh()
+	}
+
+	toggleLbl := i18n.T("dayDetailsShow")
+	if ui.todayDetailsOpen {
+		toggleLbl = i18n.T("dayDetailsHide")
+	}
+	toggle := toolButton(toggleLbl, func() {
+		ui.todayDetailsOpen = !ui.todayDetailsOpen
+		ui.showPage("today")
+	})
+
+	nav := ui.buildDayNavBar(days)
 	header := container.NewVBox(
-		ui.buildDayNavBar(days),
-		ui.buildDayMetrics(stats),
-		ui.buildWeekStrip(ui.day),
+		container.NewBorder(nil, nil, nil, toggle, nav),
+		detailsHost,
 	)
+	rebuildDetails()
+
 	timeline := ui.buildPackedTimeline(stats)
 	list := ui.buildTodayAppsList(stats.Apps)
 	split := container.NewVSplit(timeline, list)
