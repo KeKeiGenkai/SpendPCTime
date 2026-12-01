@@ -848,3 +848,41 @@ func (s *SQLite) GetLastNote(ctx context.Context, appID int64) (*Note, error) {
 	}
 	return &n, nil
 }
+
+func (s *SQLite) ListNotes(ctx context.Context, appID int64, limit int) ([]Note, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, app_id, session_id, day, template_id, comment, created_at FROM notes WHERE app_id=? ORDER BY created_at DESC LIMIT ?`, appID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	temps, _ := s.ListTemplates(ctx)
+	byID := map[int64]MarkerTemplate{}
+	for _, t := range temps {
+		byID[t.ID] = t
+	}
+	var out []Note
+	for rows.Next() {
+		var n Note
+		var sessID, tmplID sql.NullInt64
+		if err := rows.Scan(&n.ID, &n.AppID, &sessID, &n.Day, &tmplID, &n.Comment, &n.CreatedAt); err != nil {
+			return nil, err
+		}
+		if sessID.Valid {
+			v := sessID.Int64
+			n.SessionID = &v
+		}
+		if tmplID.Valid {
+			v := tmplID.Int64
+			n.TemplateID = &v
+			if t, ok := byID[v]; ok {
+				tt := t
+				n.Template = &tt
+			}
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}

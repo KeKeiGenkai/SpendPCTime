@@ -37,7 +37,9 @@ type AppUI struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	exePath   string
+	canonicalExe string
 	settings  store.Settings
+	autostartStatus autostart.Status
 	content   *fyne.Container
 	page      string
 	day       string
@@ -47,14 +49,13 @@ type AppUI struct {
 	todaySplitOffset  float64
 	todaySplit        *container.Split
 	timelineBoard     *timelineWidget
-	navToday          *widget.Button
-	navApps           *widget.Button
-	navSettings       *widget.Button
+	navHost           *fyne.Container
 	overlaysMu        sync.Mutex
 	overlays          map[int64]fyne.Window
+	startHidden       bool
 }
 
-func Run(fyneApp fyne.App, st store.Store, exePath string) {
+func Run(fyneApp fyne.App, st store.Store, exePath string, startHidden bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ui := &AppUI{
 		fyneApp:           fyneApp,
@@ -68,6 +69,7 @@ func Run(fyneApp fyne.App, st store.Store, exePath string) {
 		timelineViewEnd:   24 * 60,
 		todaySplitOffset:  0.72,
 		overlays:          map[int64]fyne.Window{},
+		startHidden:       startHidden,
 	}
 
 	settings, err := st.GetSettings(ctx)
@@ -103,9 +105,7 @@ func Run(fyneApp fyne.App, st store.Store, exePath string) {
 	}
 	go ui.collector.Run(ctx)
 
-	if settings.Autostart {
-		_ = autostart.SetEnabled(true, exePath)
-	}
+	ui.syncAutostart(settings.Autostart)
 
 	ui.setupTray()
 	ui.buildShell()
@@ -116,8 +116,12 @@ func Run(fyneApp fyne.App, st store.Store, exePath string) {
 		ui.showOnboarding()
 	} else {
 		ui.showPage("today")
-		ui.win.Show()
-		applyNativeWindowChrome(i18n.T("brand"), ui.themeDark())
+		if startHidden {
+			ui.win.Hide()
+		} else {
+			ui.win.Show()
+			applyNativeWindowChrome(i18n.T("brand"), ui.themeDark())
+		}
 	}
 
 	ui.win.ShowAndRun()
@@ -201,60 +205,57 @@ func (ui *AppUI) applyTheme(name string) {
 }
 
 func (ui *AppUI) buildShell() {
-	ui.navToday = navButton(i18n.T("today"), true, func() { ui.showPage("today") })
-	ui.navApps = navButton(i18n.T("apps"), false, func() { ui.showPage("apps") })
-	ui.navSettings = navButton(i18n.T("settings"), false, func() { ui.showPage("settings") })
-
 	dark := ui.themeDark()
 	brandIcon := widget.NewIcon(assets.IconForTheme(dark))
-	brandIcon.Resize(fyne.NewSize(18, 18))
 	brand := widget.NewLabelWithStyle(i18n.T("brand"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	brandRow := container.NewHBox(brandIcon, brand)
-	tag := captionLabel(localized("учёт времени за ПК", "PC time awareness"))
+	tag := captionLabel(i18n.T("tagline"))
 
-	navCol := container.NewVBox(
-		brandRow,
-		tag,
-		widget.NewSeparator(),
-		ui.navToday,
-		ui.navApps,
-		ui.navSettings,
+	ui.navHost = container.NewVBox()
+	ui.rebuildNav()
+
+	navCol := container.NewBorder(
+		container.NewVBox(brandRow, tag, hairline(dark)),
+		nil, nil, nil,
+		container.NewPadded(ui.navHost),
 	)
 
 	sideBG := canvas.NewRectangle(sidebarFill(dark))
-	sideBG.SetMinSize(fyne.NewSize(188, 1))
-	sideInner := container.NewPadded(navCol)
-	sidebar := container.NewStack(sideBG, sideInner)
+	sideBG.SetMinSize(fyne.NewSize(176, 1))
+	sidebar := container.NewStack(sideBG, container.New(layout.NewCustomPaddedLayout(12, 12, 10, 10), navCol))
 
 	ui.content = container.NewStack()
-	mainPad := container.NewPadded(ui.content)
-	ui.win.SetContent(container.NewBorder(nil, nil, container.NewHBox(sidebar, widget.NewSeparator()), nil, mainPad))
+	main := container.New(layout.NewCustomPaddedLayout(12, 16, 16, 16), ui.content)
+	ui.win.SetContent(container.NewBorder(nil, nil, container.NewHBox(sidebar, hairline(dark)), nil, main))
 	applyNativeWindowChrome(i18n.T("brand"), dark)
 }
 
+func (ui *AppUI) rebuildNav() {
+	if ui.navHost == nil {
+		return
+	}
+	dark := ui.themeDark()
+	page := ui.page
+	if page == "" {
+		page = "today"
+	}
+	ui.navHost.Objects = []fyne.CanvasObject{
+		navRow(i18n.T("today"), page == "today", dark, func() { ui.showPage("today") }),
+		navRow(i18n.T("apps"), page == "apps", dark, func() { ui.showPage("apps") }),
+		navRow(i18n.T("settings"), page == "settings", dark, func() { ui.showPage("settings") }),
+	}
+	ui.navHost.Refresh()
+}
+
 func (ui *AppUI) refreshNavLabels() {
-	ui.navToday.SetText(i18n.T("today"))
-	ui.navApps.SetText(i18n.T("apps"))
-	ui.navSettings.SetText(i18n.T("settings"))
+	ui.rebuildNav()
 	ui.win.SetTitle(i18n.T("brand"))
 	ui.setupTray()
 }
 
 func (ui *AppUI) markNav(page string) {
-	setNav := func(b *widget.Button, on bool) {
-		if b == nil {
-			return
-		}
-		if on {
-			b.Importance = widget.HighImportance
-		} else {
-			b.Importance = widget.LowImportance
-		}
-		b.Refresh()
-	}
-	setNav(ui.navToday, page == "today")
-	setNav(ui.navApps, page == "apps")
-	setNav(ui.navSettings, page == "settings")
+	ui.page = page
+	ui.rebuildNav()
 }
 
 func (ui *AppUI) showPage(page string) {
@@ -298,9 +299,14 @@ func (ui *AppUI) renderTodayPage(stats store.DayStats) fyne.CanvasObject {
 	if err != nil {
 		days = nil
 	}
-	header := softPanelCompact(ui.themeDark(), ui.buildDayNavBar(days))
-	timeline := softPanelCompact(ui.themeDark(), ui.buildPackedTimeline(stats))
-	list := softPanel(ui.themeDark(), ui.buildTodayAppsList(stats.Apps))
+	dark := ui.themeDark()
+	header := container.NewVBox(
+		ui.buildDayNavBar(days),
+		ui.buildDayMetrics(stats),
+		ui.buildWeekStrip(ui.day),
+	)
+	timeline := ui.buildPackedTimeline(stats)
+	list := ui.buildTodayAppsList(stats.Apps)
 	split := container.NewVSplit(timeline, list)
 	off := ui.todaySplitOffset
 	if off <= 0.05 || off >= 0.95 {
@@ -308,9 +314,10 @@ func (ui *AppUI) renderTodayPage(stats store.DayStats) fyne.CanvasObject {
 	}
 	split.SetOffset(off)
 	ui.todaySplit = split
-	gap := canvas.NewRectangle(color.NRGBA{})
-	gap.SetMinSize(fyne.NewSize(1, 4))
-	page := container.NewBorder(container.NewVBox(header, gap), nil, nil, nil, split)
+	page := container.NewBorder(
+		container.NewVBox(header, hairline(dark)),
+		nil, nil, nil, split,
+	)
 	if ui.timelineBoard != nil {
 		fyne.Do(func() {
 			ui.win.Canvas().Focus(ui.timelineBoard)
@@ -366,7 +373,7 @@ func (ui *AppUI) buildTodayAppsList(apps []store.AppDayStat) fyne.CanvasObject {
 			meta := texts.Objects[1].(*widget.Label)
 			if len(apps) == 0 {
 				name.SetText(i18n.T("noData"))
-				meta.SetText("")
+				meta.SetText(i18n.T("trackingBg"))
 				live.SetText("")
 				btn.Hide()
 				wrap.onSecondary = nil
@@ -376,7 +383,7 @@ func (ui *AppUI) buildTodayAppsList(apps []store.AppDayStat) fyne.CanvasObject {
 			a := apps[id]
 			name.SetText(a.DisplayName)
 			if running[a.AppID] {
-				live.SetText(localized("● в работе", "● running"))
+				live.SetText("● " + i18n.T("running"))
 			} else {
 				live.SetText("")
 			}
@@ -519,11 +526,22 @@ func idleRatioForRange(hours []store.HourBucket, startMin, endMin float64) float
 }
 
 func blendWithWhite(c color.NRGBA, factor float64) color.NRGBA {
+	return blendToward(c, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}, factor)
+}
+
+func blendToward(c, toward color.NRGBA, factor float64) color.NRGBA {
 	factor = clampF(factor, 0, 1)
-	mix := func(v uint8) uint8 {
-		return uint8(float64(v)*(1-factor) + 255*factor)
+	mix := func(a, b uint8) uint8 {
+		return uint8(float64(a)*(1-factor) + float64(b)*factor)
 	}
-	return color.NRGBA{R: mix(c.R), G: mix(c.G), B: mix(c.B), A: 220}
+	return color.NRGBA{R: mix(c.R, toward.R), G: mix(c.G, toward.G), B: mix(c.B, toward.B), A: 220}
+}
+
+func (ui *AppUI) idleBlend(c color.NRGBA) color.NRGBA {
+	if ui.themeDark() {
+		return blendToward(c, color.NRGBA{R: 0x1C, G: 0x20, B: 0x26, A: 0xFF}, 0.55)
+	}
+	return blendToward(c, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}, 0.72)
 }
 
 func clampF(v, lo, hi float64) float64 {
@@ -663,7 +681,6 @@ func (ui *AppUI) renderAppsPage(visible, hidden []store.App) fyne.CanvasObject {
 	}
 	state.rebuild()
 	search.OnChanged = func(string) {
-		// Filter in place — do not recreate lists (preserves scroll).
 		q := search.Text
 		state.filteredVis = filterApps(state.visible, q)
 		state.filteredHid = filterApps(state.hidden, q)
@@ -675,11 +692,11 @@ func (ui *AppUI) renderAppsPage(visible, hidden []store.App) fyne.CanvasObject {
 		}
 	}
 
-	head := softPanel(ui.themeDark(), container.NewVBox(title, hint, search))
-	gap := canvas.NewRectangle(color.NRGBA{})
-	gap.SetMinSize(fyne.NewSize(1, 8))
-	body := softPanel(ui.themeDark(), tabsHost)
-	return container.NewBorder(container.NewVBox(head, gap), nil, nil, nil, body)
+	dark := ui.themeDark()
+	return container.NewBorder(
+		container.NewVBox(title, hint, search, hairline(dark)),
+		nil, nil, nil, tabsHost,
+	)
 }
 
 func filterApps(apps []store.App, q string) []store.App {
@@ -829,7 +846,7 @@ func (ui *AppUI) buildAppsListBound(state *appsPageState, isHiddenTab bool) *wid
 			a := apps[id]
 			name.SetText(a.DisplayName)
 			if running[a.ID] {
-				live.SetText(localized("● в работе", "● running"))
+				live.SetText("● " + i18n.T("running"))
 			} else {
 				live.SetText("")
 			}
@@ -978,15 +995,42 @@ func (ui *AppUI) renderSettingsPage(s store.Settings, templates []store.MarkerTe
 	askCheck.SetChecked(s.AskNoteOnClose)
 	langSelect := widget.NewSelect([]string{"ru", "en"}, nil)
 	langSelect.SetSelected(s.Language)
-	themeSelect := widget.NewSelect([]string{"system", "light", "dark"}, nil)
-	themeSelect.SetSelected(s.Theme)
+
+	themeKeys := []string{"system", "light", "dark"}
+	themeLabels := []string{i18n.T("themeSystem"), i18n.T("themeLight"), i18n.T("themeDark")}
+	themeSelect := widget.NewSelect(themeLabels, nil)
+	themeIdx := 0
+	for i, k := range themeKeys {
+		if k == s.Theme {
+			themeIdx = i
+			break
+		}
+	}
+	themeSelect.SetSelectedIndex(themeIdx)
+
 	autoCheck := widget.NewCheck(i18n.T("autostart"), nil)
 	autoCheck.SetChecked(s.Autostart)
+	st := ui.refreshAutostartStatus()
+	statusLbl := captionLabel(autostartStatusText(st))
+	repairBtn := toolButton(i18n.T("autostartRepair"), func() {
+		go func() {
+			ui.settings.Autostart = true
+			_ = ui.store.SaveSettings(ui.ctx, ui.settings)
+			fyne.Do(func() {
+				ui.syncAutostart(true)
+				ui.showPage("settings")
+			})
+		}()
+	})
+	if st.Effective || !s.Autostart {
+		repairBtn.Hide()
+	}
 
 	tplBox := container.NewVBox()
 	for _, t := range templates {
 		t := t
-		row := container.NewBorder(nil, nil, widget.NewLabel(templateLabel(t)), nil)
+		chip := markerChip(templateLabel(t), t.Color)
+		row := container.NewBorder(nil, nil, chip, nil)
 		if !t.IsSystem {
 			del := toolButton(i18n.T("delete"), func() {
 				go func() {
@@ -994,7 +1038,7 @@ func (ui *AppUI) renderSettingsPage(s store.Settings, templates []store.MarkerTe
 					fyne.Do(func() { ui.showPage("settings") })
 				}()
 			})
-			row = container.NewBorder(nil, nil, widget.NewLabel(templateLabel(t)), del)
+			row = container.NewBorder(nil, nil, chip, del)
 		}
 		tplBox.Add(row)
 	}
@@ -1016,11 +1060,15 @@ func (ui *AppUI) renderSettingsPage(s store.Settings, templates []store.MarkerTe
 		if mins < 1 {
 			mins = 5
 		}
+		themeKey := themeKeys[0]
+		if i := themeSelect.SelectedIndex(); i >= 0 && i < len(themeKeys) {
+			themeKey = themeKeys[i]
+		}
 		next := store.Settings{
 			IdleMinutes:    mins,
 			AskNoteOnClose: askCheck.Checked,
 			Language:       langSelect.Selected,
-			Theme:          themeSelect.Selected,
+			Theme:          themeKey,
 			Autostart:      autoCheck.Checked,
 			OnboardingDone: true,
 		}
@@ -1030,12 +1078,12 @@ func (ui *AppUI) renderSettingsPage(s store.Settings, templates []store.MarkerTe
 				fyne.Do(func() { dialog.ShowError(err, ui.win) })
 				return
 			}
-			_ = autostart.SetEnabled(next.Autostart, ui.exePath)
 			ui.collector.SetIdleMinutes(next.IdleMinutes)
 			fyne.Do(func() {
 				ui.settings = next
 				i18n.Set(next.Language)
 				ui.applyTheme(next.Theme)
+				ui.syncAutostart(next.Autostart)
 				ui.buildShell()
 				ui.refreshNavLabels()
 				ui.showPage("settings")
@@ -1044,29 +1092,27 @@ func (ui *AppUI) renderSettingsPage(s store.Settings, templates []store.MarkerTe
 	})
 	save.Importance = widget.HighImportance
 
-	gap := canvas.NewRectangle(color.NRGBA{})
-	gap.SetMinSize(fyne.NewSize(1, 8))
-	head := softPanel(ui.themeDark(), container.NewVBox(title, hint))
-	general := softPanel(ui.themeDark(), container.NewVBox(
-		sectionTitle(localized("Общие", "General")),
+	dark := ui.themeDark()
+	general := container.NewVBox(
+		title, hint, hairline(dark),
 		captionLabel(i18n.T("idleMinutes")), idleEntry,
 		askCheck,
 		captionLabel(i18n.T("language")), langSelect,
 		captionLabel(i18n.T("theme")), themeSelect,
-		autoCheck,
+		autoCheck, statusLbl, repairBtn,
 		save,
-	))
-	markers := softPanel(ui.themeDark(), container.NewVBox(
+		hairline(dark),
 		sectionTitle(i18n.T("templates")),
 		tplBox,
 		container.NewBorder(nil, nil, nil, addTpl, newTpl),
-	))
-	return container.NewVScroll(container.NewVBox(head, gap, general, gap, markers))
+	)
+	return container.NewVScroll(general)
 }
 
 func (ui *AppUI) showNoteDialog(appID int64, displayName string, sessionID *int64, day string) {
 	templates, _ := ui.store.ListTemplates(ui.ctx)
 	prev, _ := ui.store.GetLastNote(ui.ctx, appID)
+	history, _ := ui.store.ListNotes(ui.ctx, appID, 8)
 
 	comment := widget.NewMultiLineEntry()
 	comment.SetMinRowsVisible(3)
@@ -1089,31 +1135,49 @@ func (ui *AppUI) showNoteDialog(appID int64, displayName string, sessionID *int6
 	sel := widget.NewSelect(labels, func(string) {})
 	sel.SetSelectedIndex(selectedIdx)
 
+	histBox := container.NewVBox(sectionTitle(i18n.T("noteHistory")))
+	if len(history) == 0 {
+		histBox.Add(captionLabel("—"))
+	} else {
+		for _, n := range history {
+			n := n
+			row := container.NewHBox()
+			if n.Template != nil {
+				row.Add(markerChip(templateLabel(*n.Template), n.Template.Color))
+			}
+			meta := captionLabel(n.Day + "  " + n.Comment)
+			row.Add(meta)
+			histBox.Add(row)
+		}
+	}
+
 	form := []*widget.FormItem{
 		{Text: i18n.T("template"), Widget: sel},
 		{Text: i18n.T("comment"), Widget: comment},
 	}
 	title := i18n.T("saveNote") + " · " + displayName
 	if prev != nil {
-		title = i18n.T("saveNote") + " · " + displayName + " · " + localized("из прошлой", "from last")
+		title = i18n.T("saveNote") + " · " + displayName + " · " + i18n.T("fromLast")
 	}
-	d := dialog.NewForm(title, i18n.T("save"), i18n.T("cancel"), form, func(ok bool) {
-		if !ok {
-			return
-		}
-		selected := indexToID[sel.SelectedIndex()]
-		_, err := ui.store.SaveNote(ui.ctx, store.SaveNoteInput{
-			AppID: appID, SessionID: sessionID, Day: day, TemplateID: selected, Comment: comment.Text,
-		})
-		if err != nil {
-			dialog.ShowError(err, ui.win)
-			return
-		}
-		if ui.page == "today" {
-			ui.showPage("today")
-		}
-	}, ui.win)
-	d.Resize(fyne.NewSize(420, 280))
+	d := dialog.NewCustomConfirm(title, i18n.T("save"), i18n.T("cancel"),
+		container.NewVBox(widget.NewForm(form...), histBox),
+		func(ok bool) {
+			if !ok {
+				return
+			}
+			selected := indexToID[sel.SelectedIndex()]
+			_, err := ui.store.SaveNote(ui.ctx, store.SaveNoteInput{
+				AppID: appID, SessionID: sessionID, Day: day, TemplateID: selected, Comment: comment.Text,
+			})
+			if err != nil {
+				dialog.ShowError(err, ui.win)
+				return
+			}
+			if ui.page == "today" {
+				ui.showPage("today")
+			}
+		}, ui.win)
+	d.Resize(fyne.NewSize(460, 420))
 	d.Show()
 }
 
@@ -1186,31 +1250,58 @@ func (ui *AppUI) showOnboarding() {
 		{"onboard1t", "onboard1"},
 		{"onboard2t", "onboard2"},
 		{"onboard3t", "onboard3"},
+		{"onboard4t", "onboard4"},
 	}
 	title := widget.NewLabelWithStyle(i18n.T(steps[0][0]), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	body := widget.NewLabel(i18n.T(steps[0][1]))
 	body.Wrapping = fyne.TextWrapWord
 	btn := widget.NewButton(i18n.T("next"), nil)
 	btn.Importance = widget.HighImportance
+	finish := func(enableAuto bool) {
+		s := ui.settings
+		s.OnboardingDone = true
+		if enableAuto {
+			s.Autostart = true
+		}
+		_ = ui.store.SaveSettings(ui.ctx, s)
+		ui.settings = s
+		if enableAuto {
+			ui.syncAutostart(true)
+		}
+		ui.showPage("today")
+		if ui.startHidden {
+			ui.win.Hide()
+		} else {
+			ui.win.Show()
+			applyNativeWindowChrome(i18n.T("brand"), ui.themeDark())
+		}
+	}
 	btn.OnTapped = func() {
 		if step < len(steps)-1 {
 			step++
 			title.SetText(i18n.T(steps[step][0]))
 			body.SetText(i18n.T(steps[step][1]))
 			if step == len(steps)-1 {
-				btn.SetText(i18n.T("finish"))
+				btn.SetText(i18n.T("enableAutostart"))
 			}
 			return
 		}
-		s := ui.settings
-		s.OnboardingDone = true
-		_ = ui.store.SaveSettings(ui.ctx, s)
-		ui.settings = s
-		ui.showPage("today")
+		finish(true)
 	}
+	skip := widget.NewButton(i18n.T("skipAutostart"), func() {
+		if step < len(steps)-1 {
+			step = len(steps) - 1
+			title.SetText(i18n.T(steps[step][0]))
+			body.SetText(i18n.T(steps[step][1]))
+			btn.SetText(i18n.T("enableAutostart"))
+			return
+		}
+		finish(false)
+	})
+	skip.Importance = widget.LowImportance
 	brand := widget.NewLabelWithStyle(i18n.T("brand"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	ui.content.Objects = []fyne.CanvasObject{
-		container.NewCenter(container.NewVBox(brand, title, body, btn)),
+		container.NewCenter(container.NewVBox(brand, title, body, container.NewHBox(btn, skip))),
 	}
 	ui.content.Refresh()
 	ui.win.Show()

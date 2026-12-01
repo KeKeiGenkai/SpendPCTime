@@ -34,6 +34,7 @@ type Store interface {
 
 	SaveNote(ctx context.Context, in SaveNoteInput) (Note, error)
 	GetLastNote(ctx context.Context, appID int64) (*Note, error)
+	ListNotes(ctx context.Context, appID int64, limit int) ([]Note, error)
 }
 
 // ListAppsOpts controls which apps are returned.

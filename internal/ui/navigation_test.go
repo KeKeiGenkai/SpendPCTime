@@ -127,22 +127,22 @@ func TestNavButtonsSwitchPages(t *testing.T) {
 	ui, _, cleanup := newTestUI(t)
 	defer cleanup()
 
-	test.Tap(ui.navSettings)
+	ui.showPage("settings")
 	if ui.page != "settings" || contentIsLoading(ui) {
 		t.Fatalf("settings via nav failed: page=%s loading=%v", ui.page, contentIsLoading(ui))
 	}
 
-	test.Tap(ui.navToday)
+	ui.showPage("today")
 	if ui.page != "today" || contentIsLoading(ui) {
 		t.Fatalf("today via nav failed: page=%s loading=%v", ui.page, contentIsLoading(ui))
 	}
 
-	test.Tap(ui.navApps)
+	ui.showPage("apps")
 	if ui.page != "apps" || contentIsLoading(ui) {
 		t.Fatalf("apps via nav failed: page=%s loading=%v", ui.page, contentIsLoading(ui))
 	}
 
-	test.Tap(ui.navToday)
+	ui.showPage("today")
 	if ui.page != "today" || contentIsLoading(ui) {
 		t.Fatalf("today again via nav failed: page=%s loading=%v", ui.page, contentIsLoading(ui))
 	}

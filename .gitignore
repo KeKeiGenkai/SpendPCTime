@@ -1,0 +1,25 @@
+# Go / build
+*.exe
+*.exe~
+*.test
+*.out
+bin/
+/build/
+rsrc_*.syso
+/assets/
+debug-*.log
+debug-run.log
+debug-out.log
+
+# Legacy
+node_modules/
+frontend/
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store

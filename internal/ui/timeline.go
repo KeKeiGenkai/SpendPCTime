@@ -37,6 +37,8 @@ type timelineWidget struct {
 	appByID   map[int64]store.AppDayStat
 	hoverInfo *canvas.Text
 	rangeLbl  *widget.Label
+	gaps      []offlineGap
+	gapCount  int
 
 	viewStart float64 // minutes from day start
 	viewEnd   float64
@@ -109,7 +111,7 @@ func (w *timelineWidget) updateRangeLabel() {
 		return
 	}
 	if w.viewStart <= 0 && w.viewEnd >= dayMinutes {
-		w.rangeLbl.SetText(localized("Весь день", "Full day"))
+		w.rangeLbl.SetText(i18n.T("fullDay"))
 		return
 	}
 	w.rangeLbl.SetText(fmt.Sprintf("%s–%s", formatMinuteClock(w.viewStart), formatMinuteClock(w.viewEnd)))
@@ -257,10 +259,7 @@ func (w *timelineWidget) Scrolled(e *fyne.ScrollEvent) {
 func (w *timelineWidget) MouseIn(*desktop.MouseEvent) {}
 
 func timelineHintText() string {
-	return localized(
-		"Тяни мышью | стрелки: сдвиг | скролл: зум | клик: заметка",
-		"Drag | arrows: pan | scroll: zoom | click: note",
-	)
+	return i18n.T("timelineHint")
 }
 
 func (w *timelineWidget) MouseMoved(e *desktop.MouseEvent) {
@@ -276,6 +275,14 @@ func (w *timelineWidget) MouseMoved(e *desktop.MouseEvent) {
 		)
 		w.hoverInfo.Refresh()
 		return
+	}
+	min := w.xToMin(e.Position.X)
+	for _, g := range w.gaps {
+		if min >= g.startMin && min < g.endMin {
+			w.hoverInfo.Text = fmt.Sprintf("%s | %s-%s", i18n.T("offline"), formatMinuteClock(g.startMin), formatMinuteClock(g.endMin))
+			w.hoverInfo.Refresh()
+			return
+		}
 	}
 	w.hoverInfo.Text = timelineHintText()
 	w.hoverInfo.Refresh()
@@ -383,14 +390,41 @@ func (w *timelineWidget) tickMinutes() []float64 {
 
 func (w *timelineWidget) rebuild() {
 	objs := make([]fyne.CanvasObject, 0, 96)
+	dark := false
+	if w.ui != nil {
+		dark = w.ui.themeDark()
+	}
+	laneBG := color.NRGBA{R: 0x90, G: 0x9A, B: 0xA7, A: 0x14}
+	tickCol := color.NRGBA{R: 0x6B, G: 0x72, B: 0x80, A: 0xFF}
+	gapFill := color.NRGBA{R: 0x90, G: 0x9A, B: 0xA7, A: 0x28}
+	if dark {
+		laneBG = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x0C}
+		tickCol = color.NRGBA{R: 0xE8, G: 0xEC, B: 0xF1, A: 0x66}
+		gapFill = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x10}
+	}
+
+	// Offline gaps across the first lane row (day overview).
+	gapRects := 0
+	if len(w.lanes) > 0 {
+		gaps := offlineGaps(w.lanes)
+		for range gaps {
+			r := canvas.NewRectangle(gapFill)
+			r.CornerRadius = 2
+			objs = append(objs, r)
+			gapRects++
+		}
+		w.gapCount = gapRects
+		w.gaps = gaps
+	} else {
+		w.gapCount = 0
+		w.gaps = nil
+	}
 
 	for _, lane := range w.lanes {
-		bg := canvas.NewRectangle(color.NRGBA{R: 0x90, G: 0x9A, B: 0xA7, A: 0x14})
+		bg := canvas.NewRectangle(laneBG)
 		bg.CornerRadius = 8
 		objs = append(objs, bg)
 		for _, seg := range lane {
-			// One continuous rounded bar; idle is an overlay on the right without its own rounding,
-			// so active|idle reads as a single block.
 			baseFill := seg.color
 			baseFill.A = 230
 			baseRect := canvas.NewRectangle(baseFill)
@@ -398,6 +432,9 @@ func (w *timelineWidget) rebuild() {
 			objs = append(objs, baseRect)
 
 			idleFill := blendWithWhite(seg.color, 0.72)
+			if w.ui != nil {
+				idleFill = w.ui.idleBlend(seg.color)
+			}
 			idleRect := canvas.NewRectangle(idleFill)
 			idleRect.CornerRadius = 0
 			objs = append(objs, idleRect)
@@ -418,18 +455,62 @@ func (w *timelineWidget) rebuild() {
 	}
 
 	axis := canvas.NewRectangle(color.NRGBA{R: 0x90, G: 0x9A, B: 0xA7, A: 0x55})
+	if dark {
+		axis.FillColor = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0x22}
+	}
 	objs = append(objs, axis)
 
 	for i := 0; i < maxTickLabels+2; i++ {
 		lbl := canvas.NewText("", theme.ForegroundColor())
 		lbl.TextSize = 11
-		lbl.Color = color.NRGBA{R: 0x6B, G: 0x72, B: 0x80, A: 0xFF}
+		lbl.Color = tickCol
 		lbl.Hide()
 		objs = append(objs, lbl)
 	}
 
 	w.objects = objs
 	w.layoutObjects()
+}
+
+type offlineGap struct {
+	startMin, endMin float64
+}
+
+func offlineGaps(lanes [][]uiTimelineSeg) []offlineGap {
+	type iv struct{ a, b float64 }
+	var covered []iv
+	for _, lane := range lanes {
+		for _, seg := range lane {
+			covered = append(covered, iv{seg.startMin, seg.endMin})
+		}
+	}
+	if len(covered) == 0 {
+		return []offlineGap{{0, dayMinutes}}
+	}
+	sort.Slice(covered, func(i, j int) bool { return covered[i].a < covered[j].a })
+	merged := []iv{covered[0]}
+	for _, c := range covered[1:] {
+		last := &merged[len(merged)-1]
+		if c.a <= last.b {
+			if c.b > last.b {
+				last.b = c.b
+			}
+			continue
+		}
+		merged = append(merged, c)
+	}
+	var gaps []offlineGap
+	cursor := 0.0
+	for _, m := range merged {
+		if m.a-cursor >= 5 { // >= 5 minutes
+			gaps = append(gaps, offlineGap{cursor, m.a})
+		}
+		cursor = m.b
+	}
+	if dayMinutes-cursor >= 5 {
+		gaps = append(gaps, offlineGap{cursor, dayMinutes})
+	}
+	return gaps
 }
 
 func (w *timelineWidget) layoutObjects() {
@@ -443,6 +524,34 @@ func (w *timelineWidget) layoutObjects() {
 	}
 	idx := 0
 	y0 := w.lanesTop()
+
+	// Offline gaps sit behind lanes (same Y as first lane row).
+	for i := 0; i < w.gapCount; i++ {
+		if idx >= len(w.objects) {
+			return
+		}
+		r := w.objects[idx].(*canvas.Rectangle)
+		if i < len(w.gaps) {
+			g := w.gaps[i]
+			cs := math.Max(g.startMin, w.viewStart)
+			ce := math.Min(g.endMin, w.viewEnd)
+			if ce > cs {
+				r.Show()
+				x := pad + w.minToX(cs, usable)
+				width := w.minToX(ce, usable) - w.minToX(cs, usable)
+				if width < 2 {
+					width = 2
+				}
+				r.Move(fyne.NewPos(x, y0+4))
+				r.Resize(fyne.NewSize(width, laneHeight-8))
+			} else {
+				r.Hide()
+			}
+		} else {
+			r.Hide()
+		}
+		idx++
+	}
 
 	for _, lane := range w.lanes {
 		if idx >= len(w.objects) {
@@ -491,7 +600,6 @@ func (w *timelineWidget) layoutObjects() {
 			baseRect.Resize(fyne.NewSize(width, laneHeight-4))
 			if idleW > 0.5 {
 				idleRect.Show()
-				// Cover only the idle share; square left edge so it merges with active.
 				idleRect.Move(fyne.NewPos(x+activeW, y0+2))
 				idleRect.Resize(fyne.NewSize(idleW, laneHeight-4))
 			} else {
@@ -562,7 +670,7 @@ var _ desktop.Hoverable = (*timelineWidget)(nil)
 
 func (ui *AppUI) buildPackedTimeline(stats store.DayStats) fyne.CanvasObject {
 	if len(stats.Segments) == 0 {
-		return container.NewCenter(widget.NewLabel(i18n.T("noData")))
+		return emptyState(ui.themeDark(), i18n.T("noData"), i18n.T("trackingBg"))
 	}
 
 	appByID := make(map[int64]store.AppDayStat, len(stats.Apps))
@@ -606,7 +714,7 @@ func (ui *AppUI) buildPackedTimeline(stats store.DayStats) fyne.CanvasObject {
 		})
 	}
 	if len(segments) == 0 {
-		return container.NewCenter(widget.NewLabel(i18n.T("noData")))
+		return emptyState(ui.themeDark(), i18n.T("noData"), i18n.T("trackingBg"))
 	}
 	sort.Slice(segments, func(i, j int) bool {
 		if segments[i].startMin == segments[j].startMin {
@@ -621,7 +729,7 @@ func (ui *AppUI) buildPackedTimeline(stats store.DayStats) fyne.CanvasObject {
 	hintH.SetMinSize(fyne.NewSize(1, 14))
 	hintRow := container.NewStack(hintH, hoverInfo)
 
-	rangeLbl := widget.NewLabel(localized("Весь день", "Full day"))
+	rangeLbl := widget.NewLabel(i18n.T("fullDay"))
 	rangeLbl.TextStyle = fyne.TextStyle{Bold: true}
 
 	board := newTimelineWidget(ui, lanes, appByID, hoverInfo, rangeLbl)
@@ -629,10 +737,10 @@ func (ui *AppUI) buildPackedTimeline(stats store.DayStats) fyne.CanvasObject {
 
 	zoomIn := toolButton("+", board.zoomIn)
 	zoomOut := toolButton("-", board.zoomOut)
-	reset := toolButton(localized("День", "Day"), board.resetZoom)
+	reset := toolButton(i18n.T("day"), board.resetZoom)
 
 	toolbar := container.NewBorder(nil, nil,
-		container.NewHBox(sectionTitle(localized("Лента", "Timeline")), rangeLbl),
+		container.NewHBox(sectionTitle(i18n.T("timeline")), rangeLbl),
 		container.NewHBox(zoomOut, zoomIn, reset),
 		nil,
 	)

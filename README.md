@@ -18,6 +18,8 @@ Windows-приложение (Go + Fyne): считает время в проц�
 
 ## Данные
 
-Всё локально: `%AppData%\SpendPCTime\spendpctime.db`
+Всё локально: `%AppData%\SpendPCTime\`
 
-Закрытие окна — в трей. Выход — из меню трея.
+Автозапуск ставит копию в `%LocalAppData%\SpendPCTime\SpendPCTime.exe` и чинит запись Windows при каждом старте.
+
+Закрытие окна — в трей. Выход — из меню трея. Флаг `/autostart` стартует только в трей.

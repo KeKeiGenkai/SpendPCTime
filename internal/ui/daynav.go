@@ -30,7 +30,7 @@ func (ui *AppUI) buildDayNavBar(daysWithData []string) fyne.CanvasObject {
 
 	prev, next := neighborDay(daysWithData, ui.day, -1), neighborDay(daysWithData, ui.day, +1)
 
-	dateBtn := softChipButton(ui.day, nil)
+	dateBtn := softChipButton(formatHumanDay(ui.day), nil)
 	dateBtn.OnTapped = func() {
 		ui.showDayCalendarPopup(dateBtn, daySet)
 	}
@@ -56,7 +56,10 @@ func (ui *AppUI) buildDayNavBar(daysWithData []string) fyne.CanvasObject {
 		nextBtn.Disable()
 	}
 
-	title := sectionTitle(i18n.T("today"))
+	title := sectionTitle(formatHumanDay(ui.day))
+	if ui.day == todayString() {
+		title.SetText(i18n.T("today"))
+	}
 	return container.NewHBox(title, prevBtn, dateBtn, nextBtn)
 }
 
@@ -132,7 +135,7 @@ func (ui *AppUI) showDayCalendarPopup(anchor fyne.CanvasObject, daySet map[strin
 	rebuild()
 	body := softPanel(ui.themeDark(), container.NewVBox(
 		container.NewBorder(nil, nil, prevM, nextM, title),
-		captionLabel(localized("Только дни с историей", "Only days with history")),
+		captionLabel(i18n.T("onlyDaysWithHistory")),
 		gridHost,
 	))
 	pop = widget.NewPopUp(body, ui.win.Canvas())
@@ -202,7 +205,7 @@ func (ui *AppUI) buildMonthGrid(month time.Time, daySet map[string]struct{}, onP
 		cells = append(cells, layout.NewSpacer())
 	}
 
-	hint := canvas.NewText(localized("серый = нет данных", "gray = no data"), color.NRGBA{R: 0x9A, G: 0xA0, B: 0xA6, A: 0xFF})
+	hint := canvas.NewText(i18n.T("grayNoData"), color.NRGBA{R: 0x9A, G: 0xA0, B: 0xA6, A: 0xFF})
 	hint.TextSize = 11
 
 	return container.NewVBox(container.NewGridWithColumns(7, cells...), hint)
